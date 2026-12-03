@@ -2,7 +2,8 @@
 ecommerce-bronze-validator (Phase 3 / TASK-4.1, Option A).
 
 Triggered by S3 ObjectCreated events on bronze/*.csv. For every file it checks:
-    bucket -> filename -> size -> UTF-8 encoding -> exact contract header
+    bucket -> file type -> filename -> size -> UTF-8 encoding -> exact contract header
+    -> sampled rows are well-formed CSV with the right number of fields
 and then whether the 3-file batch (customers, inventory, orders) is complete.
 Each result is logged as ONE JSON line, which CloudWatch Logs stores and lets us search.
 
@@ -19,6 +20,8 @@ Error policy:
 from __future__ import annotations
 
 import codecs
+import csv
+import io
 import json
 import logging
 import os
@@ -45,6 +48,21 @@ EXPECTED_HEADERS = {
     "orders": "order_id,customer_id,order_date,product_id,quantity,unit_price",
 }
 
+# Plain-English explanation for every error code (returned and logged with the codes).
+ERROR_MESSAGES = {
+    "unexpected_bucket": "Event came from a bucket this function is not configured for.",
+    "unsupported_file_type": "Only .csv files are accepted in bronze/.",
+    "invalid_key": "File name must be bronze/customers.csv, bronze/inventory.csv or bronze/orders.csv.",
+    "empty_file": "File is empty (0 bytes).",
+    "file_too_large": "File is larger than the configured MAX_BYTES limit.",
+    "not_utf8": "File is not UTF-8 text (for example UTF-16, or a binary file such as .xlsx renamed to .csv).",
+    "header_mismatch": "Header line does not match the data contract for this file.",
+    "no_data_rows": "File has a header but no data rows.",
+    "malformed_csv": "File is not well-formed CSV (wrong number of fields or an unclosed quote).",
+    "object_missing": "File no longer exists in S3 (deleted or replaced before it was checked).",
+}
+MAX_REPORTED_BAD_LINES = 5
+
 # Error codes S3 uses for "object does not exist" (GetObject vs HeadObject differ).
 NOT_FOUND = {"NoSuchKey", "404", "NotFound"}
 
@@ -61,8 +79,8 @@ def get_s3_client():
     return _s3_client
 
 
-def read_header(s3, bucket: str, key: str, size: int) -> str:
-    """Download only the first 4 KB and return the first line.
+def read_sample(s3, bucket: str, key: str, size: int) -> tuple[str, bool]:
+    """Download only the first 4 KB and return (decoded text, whole_file_read).
 
     Uses an incremental UTF-8 decoder so a multi-byte character cut in half at the
     4 KB boundary is not mistaken for invalid UTF-8. 'utf-8-sig' strips a BOM.
@@ -71,8 +89,45 @@ def read_header(s3, bucket: str, key: str, size: int) -> str:
     body = s3.get_object(Bucket=bucket, Key=key, Range=f"bytes=0-{HEADER_READ_BYTES - 1}")["Body"].read()
     whole_file_read = size <= HEADER_READ_BYTES
     text = codecs.getincrementaldecoder("utf-8-sig")().decode(body, final=whole_file_read)
-    lines = text.splitlines()  # handles both LF and CRLF
-    return lines[0].strip() if lines else ""
+    return text, whole_file_read
+
+
+def check_csv_sample(text: str, dataset: str, whole_file_read: bool) -> tuple[list[str], dict]:
+    """Check the header and the sampled data rows of one Bronze file.
+
+    Returns (error codes, extra details for the log). Only the sample is checked;
+    full row-level cleaning is Silver's job (Phase 2).
+    """
+    if not whole_file_read:
+        # The last line of a partial read is probably cut off: only check complete lines.
+        text = text[: text.rfind("\n") + 1]
+    expected = EXPECTED_HEADERS[dataset].split(",")
+
+    try:
+        rows = list(csv.reader(io.StringIO(text), strict=True))  # strict: unclosed quote -> csv.Error
+    except csv.Error as err:
+        return ["malformed_csv"], {"csv_error": str(err)}
+
+    header = rows[0] if rows else []
+    if ",".join(header).strip() != EXPECTED_HEADERS[dataset]:
+        found = [c.strip() for c in header]
+        return ["header_mismatch"], {
+            "found_header": ",".join(header)[:200],
+            "missing_columns": [c for c in expected if c not in found],
+            "unexpected_columns": [c for c in found if c not in expected][:20],
+        }
+
+    # (physical line number, row); blank lines are ignored, as Spark does.
+    data = [(n, r) for n, r in enumerate(rows[1:], start=2) if r]
+    if not data:
+        return ["no_data_rows"], {}
+    bad_lines = [n for n, r in data if len(r) != len(expected)]
+    if bad_lines:
+        return ["malformed_csv"], {
+            "expected_fields": len(expected),
+            "bad_lines": bad_lines[:MAX_REPORTED_BAD_LINES],
+        }
+    return [], {"sampled_rows": len(data)}
 
 
 def missing_batch_files(s3, bucket: str) -> list[str]:
@@ -113,7 +168,9 @@ def validate_record(record: dict, s3=None) -> dict:
     match = KEY_PATTERN.match(key)
     if bucket != EXPECTED_BUCKET:
         result["errors"].append("unexpected_bucket")
-    if not match:
+    if not key.lower().endswith(".csv"):
+        result["errors"].append("unsupported_file_type")
+    elif not match:
         result["errors"].append("invalid_key")
     if size == 0:
         result["errors"].append("empty_file")
@@ -124,10 +181,10 @@ def validate_record(record: dict, s3=None) -> dict:
     if not result["errors"]:
         dataset = match.group(1)
         try:
-            header = read_header(s3, bucket, key, size)
-            if header != EXPECTED_HEADERS[dataset]:
-                result["errors"].append("header_mismatch")
-                result["found_header"] = header[:200]
+            text, whole_file_read = read_sample(s3, bucket, key, size)
+            errors, details = check_csv_sample(text, dataset, whole_file_read)
+            result["errors"].extend(errors)
+            result.update(details)
         except UnicodeDecodeError:
             result["errors"].append("not_utf8")
         except ClientError as err:
@@ -137,6 +194,7 @@ def validate_record(record: dict, s3=None) -> dict:
                 raise  # AccessDenied / throttling -> let Lambda retry
 
     result["status"] = "REJECTED" if result["errors"] else "VALID"
+    result["messages"] = [ERROR_MESSAGES[e] for e in result["errors"]]
     if result["status"] == "VALID":
         missing = missing_batch_files(s3, bucket)
         result["batch"] = "BATCH_COMPLETE" if not missing else "BATCH_WAITING"

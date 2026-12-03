@@ -19,6 +19,8 @@ from aws import lambda_bronze_validator as v
 
 BUCKET = v.EXPECTED_BUCKET
 ORDERS_HEADER = v.EXPECTED_HEADERS["orders"]
+ORDERS_ROW = "O1,C1,2026-01-01,P1,1,9.99"
+VALID_ORDERS = (ORDERS_HEADER + "\n" + ORDERS_ROW + "\n").encode()
 
 
 @pytest.fixture
@@ -68,7 +70,7 @@ def test_valid_file_and_complete_batch(s3):
 
 
 def test_batch_waiting_lists_missing_files(s3):
-    stub_get(s3, "bronze/orders.csv", ORDERS_HEADER.encode())
+    stub_get(s3, "bronze/orders.csv", VALID_ORDERS)
     stub_batch(s3, missing=("customers", "inventory"))
     r = validate(s3, "bronze/orders.csv")
     assert r["status"] == "VALID"
@@ -77,8 +79,8 @@ def test_batch_waiting_lists_missing_files(s3):
 
 
 @pytest.mark.parametrize("header_bytes", [
-    b"\xef\xbb\xbf" + ORDERS_HEADER.encode() + b"\r\nrow\r\n",  # BOM + CRLF (Excel export)
-    ORDERS_HEADER.encode() + b"  \n",                          # trailing spaces
+    b"\xef\xbb\xbf" + ORDERS_HEADER.encode() + b"\r\n" + ORDERS_ROW.encode() + b"\r\n",  # BOM + CRLF
+    ORDERS_HEADER.encode() + b"  \n" + ORDERS_ROW.encode() + b"\n\n",  # trailing spaces, blank line
 ])
 def test_bom_and_crlf_headers_accepted(s3, header_bytes):
     stub_get(s3, "bronze/orders.csv", header_bytes)
@@ -92,7 +94,6 @@ def test_bom_and_crlf_headers_accepted(s3, header_bytes):
     "bronze/2026/orders.csv",     # sub-folder
     "silver/orders.csv",          # wrong prefix
     "bronze/orders+final.csv",    # '+' decodes to a space
-    "bronze/orders.json",         # wrong type
     "bronze/../bronze/orders.csv",
 ])
 def test_invalid_keys_rejected_without_reading(s3, raw_key):
@@ -100,8 +101,15 @@ def test_invalid_keys_rejected_without_reading(s3, raw_key):
     assert r["status"] == "REJECTED" and r["errors"] == ["invalid_key"]
 
 
+@pytest.mark.parametrize("raw_key", ["bronze/orders.json", "bronze/orders.xlsx", "bronze/orders", "bronze/notes.txt"])
+def test_unsupported_file_types_rejected(s3, raw_key):
+    r = validate(s3, raw_key)
+    assert r["errors"] == ["unsupported_file_type"]
+    assert r["messages"] == [v.ERROR_MESSAGES["unsupported_file_type"]]
+
+
 def test_url_encoded_valid_key_is_decoded(s3):
-    stub_get(s3, "bronze/orders.csv", ORDERS_HEADER.encode())
+    stub_get(s3, "bronze/orders.csv", VALID_ORDERS)
     stub_batch(s3)
     r = validate(s3, "bronze%2Forders.csv")
     assert r["key"] == "bronze/orders.csv" and r["status"] == "VALID"
@@ -131,12 +139,46 @@ def test_non_utf8_rejected(s3):
 
 
 def test_multibyte_char_cut_at_4kb_boundary_is_not_flagged(s3):
-    # Header line, then filler so a 2-byte 'é' straddles byte 4096 of a larger file.
+    # Header + full rows, then a cut-off last line where a 2-byte 'é' straddles byte 4096.
     prefix = (ORDERS_HEADER + "\n").encode()
-    data = prefix + b"x" * (4095 - len(prefix)) + "é".encode()[:1]
+    row = (ORDERS_ROW + "\n").encode()
+    body = prefix + row * ((4095 - len(prefix)) // len(row) - 1)
+    data = body + b"x" * (4095 - len(body)) + "é".encode()[:1]
     stub_get(s3, "bronze/orders.csv", data)
     stub_batch(s3)
     assert validate(s3, "bronze/orders.csv", size=10_000)["status"] == "VALID"
+
+
+def test_header_only_file_has_no_data_rows(s3):
+    stub_get(s3, "bronze/orders.csv", (ORDERS_HEADER + "\n").encode())
+    r = validate(s3, "bronze/orders.csv")
+    assert r["errors"] == ["no_data_rows"]
+    assert r["messages"] == ["File has a header but no data rows."]
+
+
+@pytest.mark.parametrize("body,bad_lines", [
+    (ORDERS_ROW + "\nO2,C2,2026-01-02,P2,1\n", [3]),                # short row
+    ("O2,C2,2026-01-02,P2,1,9.99,EXTRA\n" + ORDERS_ROW + "\n", [2]),  # long row
+])
+def test_wrong_field_count_is_malformed(s3, body, bad_lines):
+    stub_get(s3, "bronze/orders.csv", (ORDERS_HEADER + "\n" + body).encode())
+    r = validate(s3, "bronze/orders.csv")
+    assert r["errors"] == ["malformed_csv"]
+    assert r["bad_lines"] == bad_lines and r["expected_fields"] == 6
+
+
+def test_unclosed_quote_is_malformed(s3):
+    stub_get(s3, "bronze/orders.csv", (ORDERS_HEADER + '\nO1,"C1,2026-01-01,P1,1,9.99\n').encode())
+    r = validate(s3, "bronze/orders.csv")
+    assert r["errors"] == ["malformed_csv"] and "csv_error" in r
+
+
+def test_missing_column_is_named(s3):
+    stub_get(s3, "bronze/orders.csv", b"order_id,customer_id,order_date,product_id,qty\nO1,C1,2026-01-01,P1,1\n")
+    r = validate(s3, "bronze/orders.csv")
+    assert r["errors"] == ["header_mismatch"]
+    assert r["missing_columns"] == ["quantity", "unit_price"]
+    assert r["unexpected_columns"] == ["qty"]
 
 
 def test_object_deleted_before_check(s3):
@@ -200,6 +242,9 @@ def test_valid_sample_files(s3, filename, dataset):
     ("orders_utf16.csv", "not_utf8"),
     ("orders_excel_renamed.csv", "not_utf8"),
     ("orders_empty.csv", "empty_file"),
+    ("orders_header_only.csv", "no_data_rows"),
+    ("orders_wrong_field_count.csv", "malformed_csv"),
+    ("orders_unclosed_quote.csv", "malformed_csv"),
 ])
 def test_invalid_sample_files(s3, filename, error):
     r = validate_file(s3, FIXTURES / "invalid" / filename, "orders", batch_ok=False)

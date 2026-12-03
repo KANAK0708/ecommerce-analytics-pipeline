@@ -51,3 +51,6 @@
 - CSV rows with extra or missing fields cannot be mapped safely onto contract columns, so they abort the batch before any Silver or Gold output is written. Bronze files are only read.
 - Raw and output paths are canonicalized (absolute, `..` and symlinks resolved, case-normalized); Silver/Gold write folders that equal, contain or sit inside the raw folder are rejected before any write. Gold may not overlap Silver.
 - `rejected_at` is a timezone-aware UTC instant passed to Spark as epoch microseconds, so the stored value does not depend on the machine's local timezone.
+
+## 8. Phase 3 Lambda Bronze Validator (Option A, approved by Project Owner 2026-12-02)
+- New read-only handler `aws/lambda_bronze_validator.py` (tests: `tests/test_lambda_bronze_validator.py`) validates bucket, key (`bronze/{customers|inventory|orders}.csv`), size, UTF-8 and exact contract header, checks 3-file batch completeness, and logs one JSON line per file to CloudWatch. It never writes/moves/deletes S3 objects; no Glue trigger, no SNS. The older `aws/lambda_trigger.py` draft is left untouched and is not deployed.

@@ -7,7 +7,7 @@
 ## Backlog (Phases 3–5)
 - [ ] TASK-3.1: Provision AWS S3 bucket structure and verify IAM permissions
 - [ ] TASK-3.2: Create Athena database and tables via `aws/athena_ddl.sql`
-- [ ] TASK-4.1: Deploy Lambda trigger with S3 event notification
+- [ ] TASK-4.1: Deploy Lambda trigger with S3 event notification — *validator code + local tests done on `feature/phase3-lambda-validator` (2026-12-03); AWS deploy pending approval*
 - [ ] TASK-4.2: Configure GitHub Actions secrets and test deployment workflow
 - [ ] TASK-5.1: Configure Power BI Simba ODBC connection
 - [ ] TASK-5.2: Build Power BI dashboards (Sales, Inventory, CLV)

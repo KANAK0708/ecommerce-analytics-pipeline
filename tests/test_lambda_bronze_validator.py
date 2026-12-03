@@ -7,6 +7,8 @@ handler should request, in order. No network calls, no real credentials.
 from __future__ import annotations
 
 import io
+import json
+from pathlib import Path
 
 import boto3
 import pytest
@@ -160,3 +162,63 @@ def test_rejected_file_logged_as_error_json_and_event_not_logged(s3, caplog):
 def test_empty_and_non_s3_events_do_not_crash(s3):
     assert v.lambda_handler({}, None, s3=s3)["records"] == 0
     assert v.lambda_handler({"Records": [{"eventSource": "aws:sqs"}]}, None, s3=s3)["valid"] == 0
+
+
+# ---------------------------------------------------------------------------
+# Sample files on disk (tests/fixtures/lambda_bronze) and the sample S3 event.
+# Each file is "uploaded" as bronze/<dataset>.csv through the fake S3.
+# ---------------------------------------------------------------------------
+ROOT = Path(__file__).resolve().parents[1]
+FIXTURES = ROOT / "tests" / "fixtures" / "lambda_bronze"
+
+
+def validate_file(s3, path: Path, dataset: str, batch_ok: bool = True):
+    key = f"bronze/{dataset}.csv"
+    data = path.read_bytes()
+    if data:  # the empty file is rejected on size alone, before any read
+        stub_get(s3, key, data[: v.HEADER_READ_BYTES])
+        if batch_ok:
+            stub_batch(s3)
+    return validate(s3, key, size=len(data))
+
+
+@pytest.mark.parametrize("filename,dataset", [
+    ("customers.csv", "customers"),
+    ("inventory.csv", "inventory"),
+    ("orders.csv", "orders"),
+    ("orders_bom_crlf.csv", "orders"),
+])
+def test_valid_sample_files(s3, filename, dataset):
+    r = validate_file(s3, FIXTURES / "valid" / filename, dataset)
+    assert r["status"] == "VALID", r["errors"]
+
+
+@pytest.mark.parametrize("filename,error", [
+    ("orders_missing_column.csv", "header_mismatch"),
+    ("orders_swapped_customers.csv", "header_mismatch"),
+    ("orders_no_header.csv", "header_mismatch"),
+    ("orders_utf16.csv", "not_utf8"),
+    ("orders_excel_renamed.csv", "not_utf8"),
+    ("orders_empty.csv", "empty_file"),
+])
+def test_invalid_sample_files(s3, filename, error):
+    r = validate_file(s3, FIXTURES / "invalid" / filename, "orders", batch_ok=False)
+    assert r["status"] == "REJECTED" and r["errors"] == [error]
+
+
+def test_documented_sample_event(s3):
+    event = json.loads((ROOT / "aws" / "sample_events" / "s3_put_bronze_orders.json").read_text())
+    stub_get(s3, "bronze/orders.csv", (FIXTURES / "valid" / "orders.csv").read_bytes())
+    stub_batch(s3, missing=("customers",))
+    summary = v.lambda_handler(event, None, s3=s3)
+    assert summary == {"records": 1, "valid": 1, "rejected": 0, "batch_complete": False}
+
+
+@pytest.mark.parametrize("dataset", ["customers", "inventory", "orders"])
+def test_real_phase1_bronze_files_pass(s3, dataset):
+    """The generator's real output (data/raw, git-ignored) must satisfy the validator."""
+    path = ROOT / "data" / "raw" / f"{dataset}.csv"
+    if not path.exists():
+        s3.stub.deactivate()  # nothing queued; keep the fixture's teardown check happy
+        pytest.skip("data/raw not generated on this machine")
+    assert validate_file(s3, path, dataset)["status"] == "VALID"

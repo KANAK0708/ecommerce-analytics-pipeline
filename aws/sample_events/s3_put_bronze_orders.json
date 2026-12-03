@@ -1,0 +1,38 @@
+{
+  "Records": [
+    {
+      "eventVersion": "2.1",
+      "eventSource": "aws:s3",
+      "awsRegion": "ap-south-1",
+      "eventTime": "2026-12-03T10:00:00.000Z",
+      "eventName": "ObjectCreated:Put",
+      "userIdentity": {
+        "principalId": "EXAMPLE"
+      },
+      "requestParameters": {
+        "sourceIPAddress": "203.0.113.10"
+      },
+      "responseElements": {
+        "x-amz-request-id": "EXAMPLE123",
+        "x-amz-id-2": "EXAMPLE456"
+      },
+      "s3": {
+        "s3SchemaVersion": "1.0",
+        "configurationId": "bronze-csv-validator",
+        "bucket": {
+          "name": "kanak-ecommerce-analytics-2026-693121",
+          "ownerIdentity": {
+            "principalId": "EXAMPLE"
+          },
+          "arn": "arn:aws:s3:::kanak-ecommerce-analytics-2026-693121"
+        },
+        "object": {
+          "key": "bronze/orders.csv",
+          "size": 517320,
+          "eTag": "0123456789abcdef0123456789abcdef",
+          "sequencer": "0A1B2C3D4E5F678901"
+        }
+      }
+    }
+  ]
+}

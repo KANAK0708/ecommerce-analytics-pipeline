@@ -267,3 +267,174 @@ def test_real_phase1_bronze_files_pass(s3, dataset):
         s3.stub.deactivate()  # nothing queued; keep the fixture's teardown check happy
         pytest.skip("data/raw not generated on this machine")
     assert validate_file(s3, path, dataset)["status"] == "VALID"
+
+
+# ---------------------------------------------------------------------------
+# Invalid S3 event structures: must be REJECTED / IGNORED, never crash
+# (a crash makes Lambda retry an event that can never succeed).
+# ---------------------------------------------------------------------------
+def s3_record(bucket=BUCKET, key="bronze/orders.csv", size=100):
+    return {"eventName": "ObjectCreated:Put",
+            "s3": {"bucket": {"name": bucket}, "object": {"key": key, "size": size}}}
+
+
+@pytest.mark.parametrize("record", [
+    {"s3": {}},                                                          # no bucket / object
+    {"s3": {"bucket": {"name": BUCKET}}},                                # no object
+    {"s3": {"object": {"key": "bronze/orders.csv", "size": 1}}},         # no bucket
+    {"s3": {"bucket": {"name": BUCKET}, "object": {"size": 1}}},         # no key
+    s3_record(size="abc"),                                               # non-numeric size
+    s3_record(size=-5),                                                  # negative size
+    s3_record(key=5),                                                    # key not a string
+    s3_record(key=""),                                                   # empty key
+    s3_record(bucket=None),                                              # bucket not a string
+    {"s3": "not-a-dict"},
+])
+def test_malformed_s3_record_rejected_as_invalid_event(s3, record):
+    # Give every record a valid eventName so the *structure* checks are what reject it.
+    record = {"eventName": "ObjectCreated:Put", **record}
+    r = v.validate_record(record, s3=s3)  # no S3 calls stubbed: none may happen
+    assert "eventName" not in r["detail"]
+    assert r["status"] == "REJECTED" and r["errors"] == ["invalid_event"]
+    assert r["messages"] == [v.ERROR_MESSAGES["invalid_event"]] and r["detail"]
+
+
+@pytest.mark.parametrize("event,records", [
+    (None, 0),
+    ([], 0),
+    ("text", 0),
+    ({"Records": None}, 0),
+    ({"Records": {"s3": {}}}, 0),          # Records not a list
+    ({"Records": ["s3-looking-string"]}, 1),
+    ({"Records": [{"eventSource": "aws:sqs"}]}, 1),
+])
+def test_invalid_event_shapes_do_not_crash(s3, event, records):
+    summary = v.lambda_handler(event, None, s3=s3)
+    assert summary == {"records": records, "valid": 0, "rejected": 0, "batch_complete": False}
+
+
+def test_wrong_bucket_and_wrong_key_both_reported(s3):
+    r = validate(s3, "bronze/sales.csv", bucket="other-bucket")
+    assert r["errors"] == ["unexpected_bucket", "invalid_key"]
+    assert len(r["messages"]) == 2
+
+
+@pytest.mark.parametrize("dataset,bad_header,missing", [
+    ("customers", "customer_id,signup_date", ["country"]),
+    ("inventory", "product_id,product_name,category,stock,reorder_threshold", ["current_stock"]),
+])
+def test_wrong_headers_for_customers_and_inventory(s3, dataset, bad_header, missing):
+    key = f"bronze/{dataset}.csv"
+    stub_get(s3, key, (bad_header + "\nX,Y\n").encode())
+    r = validate(s3, key)
+    assert r["errors"] == ["header_mismatch"] and r["missing_columns"] == missing
+
+
+# ---------------------------------------------------------------------------
+# Logging: one parseable JSON line per file, at the right level.
+# ---------------------------------------------------------------------------
+def json_logs(caplog, level):
+    return [json.loads(r.getMessage()) for r in caplog.records if r.levelname == level]
+
+
+def test_logging_levels_and_json_structure(s3, caplog):
+    caplog.set_level("INFO")
+    stub_get(s3, "bronze/orders.csv", VALID_ORDERS)
+    stub_batch(s3)
+    event = {"Records": [make_event("bronze/orders.csv")["Records"][0],
+                         s3_record(key="bronze/orders.json"),
+                         {"s3": {}},
+                         {"eventSource": "aws:sqs"}]}
+    summary = v.lambda_handler(event, None, s3=s3)
+    assert summary == {"records": 4, "valid": 1, "rejected": 2, "batch_complete": True}
+
+    info = json_logs(caplog, "INFO")
+    assert info[0]["status"] == "VALID" and info[0]["batch"] == "BATCH_COMPLETE"
+    assert info[-1] == {"summary": summary}
+    errors = json_logs(caplog, "ERROR")
+    assert [e["errors"] for e in errors] == [["unsupported_file_type"], ["invalid_event"]]
+    assert json_logs(caplog, "WARNING") == [{"status": "IGNORED", "reason": "not_an_s3_record"}]
+
+
+# ---------------------------------------------------------------------------
+# Duplicate / repeated deliveries: S3 may deliver the same event more than once.
+# The validator only reads, so a repeat is harmless and gives the same answer;
+# the sequencer in each log line lets you spot the duplicate.
+# ---------------------------------------------------------------------------
+def test_duplicate_records_in_one_event_are_harmless(s3, caplog):
+    caplog.set_level("INFO")
+    for _ in range(2):
+        stub_get(s3, "bronze/orders.csv", VALID_ORDERS)
+        stub_batch(s3)
+    record = make_event("bronze/orders.csv")["Records"][0]
+    summary = v.lambda_handler({"Records": [record, record]}, None, s3=s3)
+    assert summary == {"records": 2, "valid": 2, "rejected": 0, "batch_complete": True}
+    results = [r for r in json_logs(caplog, "INFO") if "status" in r]
+    assert results[0] == results[1] and results[0]["sequencer"] == "0"
+    # Stubber only had get_object/head_object queued: no write/delete call was made.
+
+
+def test_repeated_invocation_gives_same_result(s3):
+    outputs = []
+    for _ in range(2):
+        stub_get(s3, "bronze/orders.csv", VALID_ORDERS)
+        stub_batch(s3, missing=("inventory",))
+        outputs.append(validate(s3, "bronze/orders.csv"))
+    assert outputs[0] == outputs[1] and outputs[0]["batch"] == "BATCH_WAITING"
+
+
+def test_access_denied_during_batch_check_is_raised(s3):
+    stub_get(s3, "bronze/orders.csv", VALID_ORDERS)
+    s3.stub.add_client_error("head_object", "AccessDenied", http_status_code=403)
+    with pytest.raises(v.ClientError):
+        validate(s3, "bronze/orders.csv")
+
+
+# ---------------------------------------------------------------------------
+# Codex QA defect 1: eventName must be an S3 ObjectCreated event.
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("event_name", [
+    "ObjectCreated:Put", "ObjectCreated:Post", "ObjectCreated:Copy", "ObjectCreated:CompleteMultipartUpload",
+])
+def test_object_created_event_names_accepted(s3, event_name):
+    stub_get(s3, "bronze/orders.csv", VALID_ORDERS)
+    stub_batch(s3)
+    record = s3_record()
+    record["eventName"] = event_name
+    r = v.validate_record(record, s3=s3)
+    assert r["status"] == "VALID" and r["event"] == event_name
+
+
+@pytest.mark.parametrize("event_name", [
+    "MISSING", None, "", "ObjectRemoved:Delete", "ObjectRestore:Completed", "ObjectCreated:",
+    "objectcreated:put", "s3:ObjectCreated:*", 123, ["ObjectCreated:Put"],
+])
+def test_missing_or_unexpected_event_name_rejected(s3, event_name):
+    record = s3_record()
+    if event_name == "MISSING":
+        del record["eventName"]
+    else:
+        record["eventName"] = event_name
+    r = v.validate_record(record, s3=s3)  # no S3 calls stubbed: none may happen
+    assert r["status"] == "REJECTED" and r["errors"] == ["invalid_event"]
+    assert "eventName" in r["detail"]
+
+
+# ---------------------------------------------------------------------------
+# Codex QA defect 2: size must be a non-negative integer, never truncated or coerced.
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("size", [1.9, 100.0, -1, -0.5, "100", "abc", True, False, None, [100], {"n": 1}])
+def test_invalid_sizes_rejected_without_coercion(s3, size):
+    r = v.validate_record(s3_record(size=size), s3=s3)
+    assert r["status"] == "REJECTED" and r["errors"] == ["invalid_event"]
+    assert "size must be a non-negative integer" in r["detail"]
+
+
+def test_zero_size_is_still_empty_file_not_invalid_event(s3):
+    assert v.validate_record(s3_record(size=0), s3=s3)["errors"] == ["empty_file"]
+
+
+def test_valid_integer_size_kept_exactly(s3):
+    stub_get(s3, "bronze/orders.csv", VALID_ORDERS)
+    stub_batch(s3)
+    assert v.validate_record(s3_record(size=517320), s3=s3)["size"] == 517320

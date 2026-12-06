@@ -60,8 +60,13 @@ ERROR_MESSAGES = {
     "no_data_rows": "File has a header but no data rows.",
     "malformed_csv": "File is not well-formed CSV (wrong number of fields or an unclosed quote).",
     "object_missing": "File no longer exists in S3 (deleted or replaced before it was checked).",
+    "invalid_event": ("S3 event record is not a valid ObjectCreated event (eventName, bucket name, "
+                      "object key or non-negative integer size is missing or wrong)."),
 }
 MAX_REPORTED_BAD_LINES = 5
+
+# S3 sends e.g. ObjectCreated:Put / :Post / :Copy / :CompleteMultipartUpload.
+EVENT_NAME_PATTERN = re.compile(r"^ObjectCreated:[A-Za-z]+$")
 
 # Error codes S3 uses for "object does not exist" (GetObject vs HeadObject differ).
 NOT_FOUND = {"NoSuchKey", "404", "NotFound"}
@@ -144,26 +149,52 @@ def missing_batch_files(s3, bucket: str) -> list[str]:
     return missing
 
 
+def parse_record(record: dict) -> dict:
+    """Pull bucket, decoded key, size, eTag and sequencer out of one S3 event record.
+
+    Raises ValueError if the record does not have the S3 ObjectCreated shape.
+    """
+    event_name = record.get("eventName")
+    if not isinstance(event_name, str) or not EVENT_NAME_PATTERN.match(event_name):
+        raise ValueError(f"malformed S3 record: eventName must be ObjectCreated:*, got {event_name!r:.80}")
+    try:
+        s3_info = record["s3"]
+        obj = s3_info["object"]
+        bucket = s3_info["bucket"]["name"]
+        raw_key = obj["key"]
+        size = obj.get("size", 0)
+    except (KeyError, TypeError, AttributeError) as err:
+        raise ValueError(f"malformed S3 record: {type(err).__name__}: {err}") from err
+    if not isinstance(bucket, str) or not isinstance(raw_key, str) or not bucket or not raw_key:
+        raise ValueError("malformed S3 record: bucket name and object key must be non-empty strings")
+    # Exact int only: no truncating 1.9 -> 1, no "100" strings; bool is a subclass of int, so exclude it.
+    if type(size) is not int or size < 0:
+        raise ValueError(f"malformed S3 record: size must be a non-negative integer, got {size!r:.80}")
+    return {
+        "event": event_name,
+        "bucket": bucket,
+        # S3 events URL-encode keys: spaces arrive as '+', specials as '%xx'.
+        "key": urllib.parse.unquote_plus(raw_key),
+        "size": size,
+        "etag": obj.get("eTag"),
+        "sequencer": obj.get("sequencer"),  # helps spot duplicate deliveries
+        "errors": [],
+    }
+
+
 def validate_record(record: dict, s3=None) -> dict:
     """Validate one S3 event record and return a result dict.
 
-    Raises only on infrastructure errors; validation failures go in result["errors"].
+    Raises only on infrastructure errors; validation failures (including a malformed
+    record) go in result["errors"], so Lambda does not retry them.
     """
+    try:
+        result = parse_record(record)
+    except ValueError as err:
+        return {"event": None, "errors": ["invalid_event"], "detail": str(err)[:200],
+                "status": "REJECTED", "messages": [ERROR_MESSAGES["invalid_event"]]}
+    bucket, key, size = result["bucket"], result["key"], result["size"]
     s3 = s3 or get_s3_client()
-    s3_info = record["s3"]
-    bucket = s3_info["bucket"]["name"]
-    # S3 events URL-encode keys: spaces arrive as '+', specials as '%xx'.
-    key = urllib.parse.unquote_plus(s3_info["object"]["key"])
-    size = int(s3_info["object"].get("size", 0))
-    result = {
-        "event": record.get("eventName"),
-        "bucket": bucket,
-        "key": key,
-        "size": size,
-        "etag": s3_info["object"].get("eTag"),
-        "sequencer": s3_info["object"].get("sequencer"),  # helps spot duplicate deliveries
-        "errors": [],
-    }
 
     match = KEY_PATTERN.match(key)
     if bucket != EXPECTED_BUCKET:
@@ -207,10 +238,13 @@ def lambda_handler(event, context, s3=None):
 
     The raw event is deliberately not logged: it contains the uploader's IP and principal ID.
     """
-    records = (event or {}).get("Records") or []
+    records = event.get("Records") if isinstance(event, dict) else None
+    if not isinstance(records, list):
+        logger.warning(json.dumps({"status": "IGNORED", "reason": "no_records_list"}))
+        records = []
     results = []
     for record in records:
-        if "s3" not in record:
+        if not isinstance(record, dict) or "s3" not in record:
             logger.warning(json.dumps({"status": "IGNORED", "reason": "not_an_s3_record"}))
             continue
         result = validate_record(record, s3=s3)

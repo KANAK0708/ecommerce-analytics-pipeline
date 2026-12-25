@@ -6,6 +6,7 @@ write calls to a temporary folder, so the job runs its real S3 code path.
 
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 
 import pytest
@@ -201,3 +202,21 @@ def test_phase1_data_matches_verified_baseline(spark, tmp_path):
     assert summary.gold == {"gold_daily_sales": 181, "gold_inventory_health": 294, "gold_customer_metrics": 985}
     daily = spark.read.parquet(str(tmp_path / "gold" / "gold_daily_sales"))
     assert daily.agg(F.round(F.sum("total_revenue"), 2)).first()[0] == 5016285.01
+
+
+@pytest.mark.parametrize("tampered", [False, True])
+def test_file_hashes_from_the_lambda_are_checked_before_any_write(spark, tmp_path, tampered):
+    raw = _write_bronze(tmp_path / "bronze")
+    hashes = {name: hashlib.sha256((raw / f"{name}.csv").read_bytes()).hexdigest()
+              for name in ("customers", "inventory", "orders")}
+    if tampered:
+        hashes["orders"] = "0" * 64
+    argv = _argv(raw, tmp_path / "silver", tmp_path / "gold") + [
+        "--file_sha256", ",".join(f"{k}={v}" for k, v in hashes.items())]
+
+    if tampered:
+        with pytest.raises(ValueError, match="orders.csv changed"):
+            glue_job.main(argv)
+        assert not (tmp_path / "silver").exists() and not (tmp_path / "gold").exists()
+    else:
+        assert glue_job.main(argv).gold["gold_daily_sales"] == 2

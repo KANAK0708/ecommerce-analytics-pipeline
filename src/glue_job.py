@@ -16,6 +16,8 @@ Job parameters
     --gold_path       output folder under gold/
     --reference_date  YYYY-MM-DD, must match the data generator run
     --batch_id        label for this run, printed in the job output
+    --file_sha256     optional, customers=<hash>,inventory=<hash>,orders=<hash>;
+                      set by the Lambda so a file changed after validation is not loaded
 
 Glue adds its own arguments (--JOB_NAME and so on); they are ignored.
 
@@ -33,6 +35,7 @@ from pathlib import Path
 from typing import Optional, Sequence
 
 from pyspark.sql import SparkSession
+from pyspark.sql import functions as F
 
 from src.etl.gold_aggregate import build_gold, gold_write_destinations
 from src.etl.silver_clean import (
@@ -127,12 +130,23 @@ def get_glue_spark_session() -> SparkSession:
     )
 
 
+def verify_hashes(spark: SparkSession, bronze_path: str, file_sha256: str) -> None:
+    """Raise ValueError unless each Bronze file still has the SHA-256 the Lambda recorded."""
+    for item in file_sha256.split(","):
+        table, expected = item.split("=")
+        files = spark.read.format("binaryFile").load(f"{bronze_path}/{table}.csv")
+        actual = files.select(F.sha2(F.col("content"), 256)).first()[0]
+        if actual != expected:
+            raise ValueError(f"{table}.csv changed after the batch was validated; nothing was written")
+
+
 def run_etl(
     spark: SparkSession,
     bronze_path: str,
     silver_path: str,
     gold_path: str,
     reference_date: str = DEFAULT_REFERENCE_DATE,
+    file_sha256: Optional[str] = None,
 ) -> PipelineSummary:
     """Run Silver then Gold. Paths must already have passed ``check_paths``.
 
@@ -152,6 +166,8 @@ def run_etl(
         "inventory": clean_inventory(read("inventory", INVENTORY_COLUMNS), rejected_at=run_ts),
         "orders": clean_orders(read("orders", ORDER_COLUMNS), rejected_at=run_ts),
     }
+    if file_sha256:  # after the reads, before the first write
+        verify_hashes(spark, bronze_path, file_sha256)
     for name, result in results.items():
         write_parquet(result.silver, f"{silver_path}/{name}")
         write_parquet(result.quarantine, f"{silver_path}/quarantine/{name}")
@@ -180,6 +196,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--gold_path", required=True)
     parser.add_argument("--reference_date", default=DEFAULT_REFERENCE_DATE)
     parser.add_argument("--batch_id", default="manual")
+    parser.add_argument("--file_sha256")
     return parser.parse_known_args(argv)[0]
 
 
@@ -193,7 +210,9 @@ def main(argv: Optional[Sequence[str]] = None) -> PipelineSummary:
     args = parse_args(argv)
     bronze, silver, gold = check_paths(args.bronze_path, args.silver_path, args.gold_path)
     logger.info("batch_id=%s bronze=%s silver=%s gold=%s", args.batch_id, bronze, silver, gold)
-    summary = run_etl(get_glue_spark_session(), bronze, silver, gold, args.reference_date)
+    summary = run_etl(
+        get_glue_spark_session(), bronze, silver, gold, args.reference_date, args.file_sha256
+    )
     print("\n".join([f"batch_id: {args.batch_id}"] + summary.lines()))
     return summary
 

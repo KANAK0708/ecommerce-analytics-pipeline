@@ -1,0 +1,19 @@
+{
+  "source": [
+    "aws.glue"
+  ],
+  "detail-type": [
+    "Glue Job State Change"
+  ],
+  "detail": {
+    "jobName": [
+      "ecommerce-medallion-etl"
+    ],
+    "state": [
+      "SUCCEEDED",
+      "FAILED",
+      "TIMEOUT",
+      "STOPPED"
+    ]
+  }
+}

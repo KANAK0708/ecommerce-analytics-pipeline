@@ -1,62 +1,94 @@
-"""Unit tests for aws/lambda_pipeline_trigger.py. No AWS calls, no real credentials.
+"""Tests for the Lambda orchestration. No AWS calls, no real credentials.
 
-S3 and Glue are replaced by small in-memory fakes. One test also drives the Glue
-adapter through botocore's Stubber, which checks the request shapes against the
-real Glue API model.
+FakeS3 enforces aws/deploy/lambda-policy.json, so a handler that reaches outside
+its permissions fails here the way it would in AWS.
 """
 
 from __future__ import annotations
 
+import fnmatch
 import hashlib
 import io
 import itertools
+import json
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import boto3
 import pytest
 from botocore.exceptions import ClientError
-from botocore.stub import Stubber
+from botocore.stub import ANY, Stubber
 
+from aws import batch_ledger as bl
 from aws import lambda_bronze_validator as v
 from aws import lambda_pipeline_trigger as t
+from aws import make_manifest
 
 BUCKET = v.EXPECTED_BUCKET
-T0 = datetime(2026, 12, 25, 10, 0, 0, tzinfo=timezone.utc)
 NAMES = ("customers", "inventory", "orders")
-GOOD = {name: (v.EXPECTED_HEADERS[name] + "\n" + ",".join("x" * len(v.EXPECTED_HEADERS[name].split(","))) + "\n")
-        for name in NAMES}
+POLICY = json.loads((Path(__file__).resolve().parents[1] / "aws" / "deploy" / "lambda-policy.json").read_text())
+T0 = datetime(2026, 12, 25, 10, 0, 0, tzinfo=timezone.utc)
 
 
-def client_error(code: str, operation: str) -> ClientError:
+def error(code: str, operation: str) -> ClientError:
     return ClientError({"Error": {"Code": code, "Message": code}}, operation)
+
+
+def allowed(action: str, resource: str, prefix: str | None = None) -> bool:
+    for s in POLICY["Statement"]:
+        actions = [s["Action"]] if isinstance(s["Action"], str) else s["Action"]
+        resources = [s["Resource"]] if isinstance(s["Resource"], str) else s["Resource"]
+        if action in actions and any(fnmatch.fnmatchcase(resource, r) for r in resources):
+            patterns = s.get("Condition", {}).get("StringLike", {}).get("s3:prefix")
+            if patterns is None or (prefix is not None and any(fnmatch.fnmatchcase(prefix, p) for p in patterns)):
+                return True
+    return False
 
 
 class FakeS3:
     def __init__(self):
         self.objects: dict[str, tuple[bytes, datetime]] = {}
+        self.clock = T0
+        self.conflicts = 0  # make the next N conditional writes lose
 
-    def put(self, name: str, seconds: int = 0, body: str | None = None) -> dict:
-        """Store bronze/<name>.csv uploaded at T0+seconds and return its S3 event."""
-        key = f"bronze/{name}.csv"
-        data = (GOOD[name] if body is None else body).encode()
-        self.objects[key] = (data, T0 + timedelta(seconds=seconds))
-        return {"Records": [{"eventName": "ObjectCreated:Put",
-                             "s3": {"bucket": {"name": BUCKET},
-                                    "object": {"key": key, "size": len(data),
-                                               "eTag": hashlib.md5(data).hexdigest(), "sequencer": "0"}}}]}
+    def put(self, key: str, data: bytes):
+        self.clock += timedelta(seconds=1)
+        self.objects[key] = (data, self.clock)
 
-    def _get(self, key, operation):
-        if key not in self.objects:
-            raise client_error("404" if operation == "HeadObject" else "NoSuchKey", operation)
-        return self.objects[key]
+    def _check(self, action, key):
+        if not allowed(action, f"arn:aws:s3:::{BUCKET}/{key}"):
+            raise error("AccessDenied", action)
 
-    def get_object(self, Bucket, Key, Range):
-        return {"Body": io.BytesIO(self._get(Key, "GetObject")[0][:4096])}
+    def get_object(self, Bucket, Key, Range=None):
+        self._check("s3:GetObject", Key)
+        if Key not in self.objects:
+            # Without unconditional s3:ListBucket, S3 hides whether a key exists.
+            raise error("AccessDenied", "GetObject")
+        data = self.objects[Key][0]
+        if Range:
+            data = data[: int(Range.split("-")[1]) + 1]
+        return {"Body": io.BytesIO(data), "ETag": hashlib.md5(self.objects[Key][0]).hexdigest()}
 
-    def head_object(self, Bucket, Key):
-        data, modified = self._get(Key, "HeadObject")
-        return {"ContentLength": len(data), "LastModified": modified,
-                "ETag": f'"{hashlib.md5(data).hexdigest()}"'}
+    def put_object(self, Bucket, Key, Body, IfMatch=None, IfNoneMatch=None):
+        self._check("s3:PutObject", Key)
+        current = hashlib.md5(self.objects[Key][0]).hexdigest() if Key in self.objects else None
+        if self.conflicts:
+            self.conflicts -= 1
+            raise error("PreconditionFailed", "PutObject")
+        if (IfNoneMatch and current) or (IfMatch and IfMatch != current):
+            raise error("PreconditionFailed", "PutObject")
+        self.put(Key, Body)
+
+    def list_objects_v2(self, Bucket, Prefix, ContinuationToken=None):
+        if not allowed("s3:ListBucket", f"arn:aws:s3:::{BUCKET}", Prefix):
+            raise error("AccessDenied", "ListObjectsV2")
+        keys = sorted(k for k in self.objects if k.startswith(Prefix))
+        start = int(ContinuationToken or 0)
+        page = {"Contents": [{"Key": k, "Size": len(self.objects[k][0]), "LastModified": self.objects[k][1]}
+                             for k in keys[start:start + 3]], "IsTruncated": start + 3 < len(keys)}
+        if page["IsTruncated"]:
+            page["NextContinuationToken"] = str(start + 3)
+        return page
 
 
 class FakeGlue:
@@ -64,26 +96,40 @@ class FakeGlue:
 
     def __init__(self):
         self.runs: list[dict] = []
-        self.errors: list[str] = []  # error codes to raise on the next start calls
-        self._ids = itertools.count(1)
-
-    def get_job_runs(self, JobName, MaxResults):
-        return {"JobRuns": list(reversed(self.runs))[:MaxResults]}
+        self.errors: list[str] = []
+        self.ids = itertools.count(1)
 
     def start_job_run(self, JobName, Arguments):
         if self.errors:
-            raise client_error(self.errors.pop(0), "StartJobRun")
+            raise error(self.errors.pop(0), "StartJobRun")
         if any(r["JobRunState"] == "RUNNING" for r in self.runs):
-            raise client_error("ConcurrentRunsExceededException", "StartJobRun")
-        run = {"Id": f"jr_{next(self._ids)}", "JobRunState": "RUNNING", "Arguments": Arguments}
+            raise error("ConcurrentRunsExceededException", "StartJobRun")
+        run = {"Id": f"jr_{next(self.ids)}", "JobRunState": "RUNNING", "Arguments": Arguments}
         self.runs.append(run)
         return {"JobRunId": run["Id"]}
 
+    def get_job_run(self, JobName, RunId):
+        for run in self.runs:
+            if run["Id"] == RunId:
+                return {"JobRun": run}
+        raise error("EntityNotFoundException", "GetJobRun")
+
+    def get_job_runs(self, JobName, NextToken=None):
+        newest = list(reversed(self.runs))
+        start = int(NextToken or 0)
+        page = {"JobRuns": newest[start:start + 2]}
+        if start + 2 < len(newest):
+            page["NextToken"] = str(start + 2)
+        return page
+
+    def finish(self, state="SUCCEEDED"):
+        self.runs[-1]["JobRunState"] = state
+
 
 @pytest.fixture(autouse=True)
-def job_name(monkeypatch):
+def env(monkeypatch):
     monkeypatch.setenv("GLUE_JOB_NAME", "ecommerce-medallion-etl")
-    monkeypatch.delenv("BATCH_WINDOW_SECONDS", raising=False)
+    monkeypatch.delenv("MAX_ATTEMPTS", raising=False)
 
 
 @pytest.fixture
@@ -91,189 +137,308 @@ def aws():
     return FakeS3(), FakeGlue()
 
 
-def run(event, aws):
-    return t.lambda_handler(event, None, s3=aws[0], glue=aws[1])
+def content(name: str, tag: str) -> bytes:
+    header = v.EXPECTED_HEADERS[name]
+    return (header + "\n" + ",".join([tag] * len(header.split(","))) + "\n").encode()
 
 
-def outcome(event, aws) -> str:
-    return run(event, aws)["outcomes"][0]["outcome"]
+def manifest(batch_id: str, files: dict[str, bytes]) -> bytes:
+    return json.dumps({"batch_id": batch_id,
+                       "files": {n: hashlib.sha256(d).hexdigest() for n, d in files.items()}}).encode()
 
 
-def upload_all(s3, offsets=(0, 1, 2)) -> list[dict]:
-    return [s3.put(name, seconds) for name, seconds in zip(NAMES, offsets)]
+def upload(s3, batch_id: str, tag: str | None = None, skip=()) -> dict[str, bytes]:
+    files = {f"{n}.csv": content(n, tag or batch_id) for n in NAMES}
+    for name, data in {**files, "manifest.json": manifest(batch_id, files)}.items():
+        if name not in skip:
+            s3.put(f"bronze/batches/{batch_id}/{name}", data)
+    return files
 
 
-# --- parsing and rejection (rules come from the Phase 3 validator) ---
-def test_valid_event_is_parsed(aws):
-    event = aws[0].put("orders")
-    result = run(event, aws)
-    assert result["records"] == 1 and result["valid"] == 1
-    assert result["outcomes"][0]["key"] == "bronze/orders.csv"
+def event(s3, key: str, bucket: str = BUCKET) -> dict:
+    size = len(s3.objects[key][0]) if key in s3.objects else 10
+    return {"Records": [{"eventName": "ObjectCreated:Put",
+                         "s3": {"bucket": {"name": bucket}, "object": {"key": key, "size": size}}}]}
 
 
-@pytest.mark.parametrize("change", [
-    {"bucket": {"name": "someone-elses-bucket"}},
-    {"object": {"key": "bronze/products.csv", "size": 10}},
-    {"object": {"key": "silver/orders.csv", "size": 10}},
-    {"object": {"key": "bronze/orders.json", "size": 10}},
-    {"object": {"key": "bronze/orders.csv", "size": 0}},
-])
-def test_invalid_bucket_or_file_is_rejected(aws, change):
-    upload_all(aws[0])
-    event = aws[0].put("orders", 3)
-    event["Records"][0]["s3"].update(change)
-    result = run(event, aws)
-    assert result["rejected"] == 1 and result["outcomes"][0]["outcome"] == "INVALID_FILE"
+def send(aws, batch_id, name="manifest.json") -> str:
+    result = t.lambda_handler(event(aws[0], f"bronze/batches/{batch_id}/{name}"), None, s3=aws[0], glue=aws[1])
+    return result["outcomes"][0]["outcome"]
+
+
+def tick(aws, source="aws.glue"):
+    return t.lambda_handler({"source": source}, None, s3=aws[0], glue=aws[1])
+
+
+def status(aws, batch_id) -> str:
+    return json.loads(aws[0].objects[bl.LEDGER_KEY][0])["batches"][batch_id]["status"]
+
+
+def started(aws) -> list[str]:
+    return [r["Arguments"]["--batch_id"] for r in aws[1].runs]
+
+
+# --- recognising a batch ---
+def test_complete_batch_starts_glue_with_that_batch_folder(aws):
+    files = upload(aws[0], "b1")
+    assert send(aws, "b1") == "PENDING"
+    args = aws[1].runs[0]["Arguments"]
+    assert args["--bronze_path"] == f"s3://{BUCKET}/bronze/batches/b1/"
+    for name, data in files.items():
+        assert f"{name[:-4]}={hashlib.sha256(data).hexdigest()}" in args["--file_sha256"]
+    assert status(aws, "b1") == "RUNNING"
+
+
+@pytest.mark.parametrize("missing", ["manifest.json", "customers.csv", "inventory.csv", "orders.csv"])
+def test_incomplete_batch_waits(aws, missing):
+    upload(aws[0], "b1", skip=(missing,))
+    present = "orders.csv" if missing != "orders.csv" else "customers.csv"
+    assert send(aws, "b1", present) == "WAITING_FOR_FILES"
     assert aws[1].runs == []
 
 
-@pytest.mark.parametrize("event", [None, {}, {"Records": "x"}, {"Records": [1, {"sqs": {}}]}])
-def test_non_s3_events_are_ignored(aws, event):
-    assert run(event, aws)["outcomes"] == []
+@pytest.mark.parametrize("order", list(itertools.permutations(["customers.csv", "orders.csv", "manifest.json"])))
+def test_one_run_whatever_order_the_events_arrive(aws, order):
+    upload(aws[0], "b1")
+    for name in order:
+        send(aws, "b1", name)
+    assert started(aws) == ["b1"]
 
 
-# --- batch detection ---
-@pytest.mark.parametrize("present", [("orders",), ("customers", "orders"), ("customers", "inventory")])
-def test_incomplete_batch_waits(aws, present):
-    events = [aws[0].put(name) for name in present]
-    assert [outcome(e, aws) for e in events] == ["WAITING_FOR_FILES"] * len(present)
+def test_files_from_different_batches_are_never_combined(aws):
+    upload(aws[0], "b1", skip=("orders.csv",))
+    upload(aws[0], "b2", skip=("customers.csv", "inventory.csv"))
+    assert send(aws, "b1") == "WAITING_FOR_FILES" and send(aws, "b2") == "WAITING_FOR_FILES"
     assert aws[1].runs == []
 
 
-@pytest.mark.parametrize("order", list(itertools.permutations(range(3))))
-def test_three_arrivals_start_glue_exactly_once_in_any_order(aws, order):
-    for i in order:
-        run(aws[0].put(NAMES[i], seconds=i), aws)
-    assert len(aws[1].runs) == 1
+def test_file_that_does_not_match_the_manifest_is_rejected(aws):
+    upload(aws[0], "b1")
+    aws[0].put("bronze/batches/b1/orders.csv", content("orders", "from-another-batch"))
+    assert send(aws, "b1") == "REJECTED"
+    assert aws[1].runs == [] and status(aws, "b1") == "REJECTED"
 
 
-@pytest.mark.parametrize("delivery", list(itertools.permutations(range(3))))
-def test_out_of_order_delivery_after_all_uploaded(aws, delivery):
-    """Same-second uploads and late events must still give one run, never zero."""
-    events = upload_all(aws[0], offsets=(0, 0, 0))
-    outcomes = []
-    for i in delivery:
-        outcomes.append(outcome(events[i], aws))
-    assert outcomes == ["STARTED", "ALREADY_STARTED", "ALREADY_STARTED"]
-    assert len(aws[1].runs) == 1
+def test_corrected_upload_clears_a_rejection(aws):
+    files = upload(aws[0], "b1")
+    aws[0].put("bronze/batches/b1/orders.csv", b"wrong,header\n1,2\n")
+    assert send(aws, "b1") == "REJECTED"
+    aws[0].put("bronze/batches/b1/orders.csv", files["orders.csv"])
+    assert send(aws, "b1", "orders.csv") == "PENDING"
+    assert started(aws) == ["b1"]
 
 
-def test_last_delivered_event_for_the_newest_file_is_not_needed(aws):
-    """The newest file's event arrives before the others exist: a later event starts the run."""
-    s3 = aws[0]
-    orders = s3.put("orders", 5)
-    assert outcome(orders, aws) == "WAITING_FOR_FILES"
-    s3.put("inventory", 4)
-    customers = s3.put("customers", 3)  # older timestamp, e.g. a slower multipart upload
-    assert outcome(customers, aws) == "STARTED"
+@pytest.mark.parametrize("body", [b"not json", b"[]", b'{"batch_id": "other", "files": {}}',
+                                  b'{"batch_id": "b1", "files": {"customers.csv": "abc"}}'])
+def test_bad_manifest_is_rejected(aws, body):
+    upload(aws[0], "b1")
+    aws[0].put("bronze/batches/b1/manifest.json", body)
+    assert send(aws, "b1") == "REJECTED" and aws[1].runs == []
 
 
-def test_one_new_file_beside_old_ones_does_not_start(aws):
-    upload_all(aws[0])
-    assert outcome(aws[0].put("orders", 3600, GOOD["orders"] * 1), aws) == "STALE_BATCH"
+def test_reusing_a_batch_id_for_new_data_is_refused(aws):
+    upload(aws[0], "b1")
+    send(aws, "b1")
+    aws[1].finish()
+    upload(aws[0], "b1", tag="new-data")
+    assert send(aws, "b1") == "BATCH_ID_REUSED"
+    assert started(aws) == ["b1"]
+
+
+def test_file_changed_while_queued_is_not_run(aws):
+    upload(aws[0], "b1")
+    send(aws, "b1")
+    upload(aws[0], "b2")
+    send(aws, "b2")
+    aws[0].put("bronze/batches/b2/orders.csv", content("orders", "changed"))
+    aws[1].finish()
+    tick(aws)
+    assert status(aws, "b2") == "REJECTED" and started(aws) == ["b1"]
+
+
+@pytest.mark.parametrize("key", ["bronze/orders.csv", "bronze/batches/b1/extra.csv", "silver/orders.csv"])
+def test_other_keys_never_start_glue(aws, key):
+    upload(aws[0], "b1")
+    aws[0].put(key, content("orders", "x"))
+    t.lambda_handler(event(aws[0], key), None, s3=aws[0], glue=aws[1])
     assert aws[1].runs == []
 
 
-def test_batch_window_is_configurable(aws, monkeypatch):
-    monkeypatch.setenv("BATCH_WINDOW_SECONDS", "7200")
-    upload_all(aws[0])
-    assert outcome(aws[0].put("orders", 3600), aws) == "STARTED"
-
-
-def test_one_bad_file_blocks_the_batch(aws):
-    s3 = aws[0]
-    s3.put("customers", body="wrong,header\n1,2\n")
-    s3.put("inventory", 1)
-    orders = s3.put("orders", 2)
-    result = run(orders, aws)["outcomes"][0]
-    assert result["outcome"] == "BATCH_REJECTED"
-    assert result["rejected_files"] == {"bronze/customers.csv": ["header_mismatch"]}
+def test_wrong_bucket_and_non_s3_events_are_ignored(aws):
+    upload(aws[0], "b1")
+    e = event(aws[0], "bronze/batches/b1/manifest.json", bucket="other")
+    assert t.lambda_handler(e, None, s3=aws[0], glue=aws[1])["outcomes"][0]["outcome"] == "INVALID_FILE"
+    for junk in (None, {}, {"Records": [{"sqs": {}}]}):
+        t.lambda_handler(junk, None, s3=aws[0], glue=aws[1])
     assert aws[1].runs == []
 
 
-def test_event_for_an_overwritten_file_is_skipped(aws):
-    events = upload_all(aws[0])
-    aws[0].put("orders", 30, GOOD["orders"] + GOOD["orders"].splitlines()[1] + "\n")
-    assert outcome(events[2], aws) == "SUPERSEDED"
-    assert aws[1].runs == []
+# --- queue while Glue is busy ---
+def test_batches_arriving_while_glue_runs_are_queued_and_processed_in_order(aws):
+    for batch_id in ("b1", "b2", "b3"):
+        upload(aws[0], batch_id)
+        send(aws, batch_id)
+    assert started(aws) == ["b1"] and status(aws, "b2") == status(aws, "b3") == "PENDING"
+    for _ in range(3):
+        aws[1].finish()
+        tick(aws)
+    assert started(aws) == ["b1", "b2", "b3"]
+    assert [status(aws, b) for b in ("b1", "b2", "b3")] == ["SUCCEEDED"] * 3
 
 
-# --- idempotency, retries, failures ---
-def test_repeated_invocations_start_once(aws):
-    events = upload_all(aws[0])
-    for event in events * 5:
-        run(event, aws)
-    assert len(aws[1].runs) == 1
+def test_manual_glue_run_does_not_lose_the_batch(aws):
+    aws[1].runs.append({"Id": "manual", "JobRunState": "RUNNING", "Arguments": {}})
+    upload(aws[0], "b1")
+    for _ in range(10):
+        send(aws, "b1")
+    assert status(aws, "b1") == "PENDING"
+    aws[1].finish()
+    tick(aws, "aws.events")
+    assert status(aws, "b1") == "RUNNING"
 
 
-@pytest.mark.parametrize("state", ["SUCCEEDED", "FAILED", "TIMEOUT", "STOPPED"])
-def test_a_batch_already_attempted_is_not_started_again(aws, state):
-    events = upload_all(aws[0])
-    run(events[2], aws)
-    aws[1].runs[0]["JobRunState"] = state
-    assert outcome(events[2], aws) == "ALREADY_STARTED"
-    assert len(aws[1].runs) == 1
+# --- failures and retries ---
+def test_glue_failure_is_retried_once_then_reported_failed(aws):
+    upload(aws[0], "b1")
+    send(aws, "b1")
+    aws[1].finish("FAILED")
+    tick(aws)
+    assert started(aws) == ["b1", "b1"]
+    aws[1].finish("TIMEOUT")
+    result = tick(aws)
+    assert status(aws, "b1") == "FAILED" and started(aws) == ["b1", "b1"]
+    assert {"batch_id": "b1", "status": "FAILED"}.items() <= result["changes"][0].items()
+    assert send(aws, "b1") == "DUPLICATE" and len(aws[1].runs) == 2
 
 
-def test_reupload_after_a_failed_run_is_a_new_batch(aws):
-    run(upload_all(aws[0])[2], aws)
-    aws[1].runs[0]["JobRunState"] = "FAILED"
-    for event in upload_all(aws[0], offsets=(3600, 3601, 3602)):
-        run(event, aws)
-    assert len(aws[1].runs) == 2
-    assert aws[1].runs[0]["Arguments"]["--batch_id"] != aws[1].runs[1]["Arguments"]["--batch_id"]
+def test_stopped_run_is_not_retried_and_manual_retry_works(aws):
+    upload(aws[0], "b1")
+    send(aws, "b1")
+    aws[1].finish("STOPPED")
+    tick(aws)
+    assert status(aws, "b1") == "FAILED" and len(aws[1].runs) == 1
+    t.lambda_handler({"retry_batch": "b1"}, None, s3=aws[0], glue=aws[1])
+    assert status(aws, "b1") == "RUNNING" and len(aws[1].runs) == 2
 
 
-def test_busy_job_raises_so_lambda_retries(aws):
-    run(upload_all(aws[0])[2], aws)
-    events = upload_all(aws[0], offsets=(60, 61, 62))
-    with pytest.raises(ClientError, match="ConcurrentRunsExceededException"):
-        run(events[2], aws)
-    aws[1].runs[0]["JobRunState"] = "SUCCEEDED"
-    assert outcome(events[2], aws) == "STARTED"  # the retry
-
-
-def test_glue_error_is_raised_and_the_retry_succeeds(aws):
-    events = upload_all(aws[0])
-    aws[1].errors.append("ThrottlingException")
+def test_start_errors_are_raised_and_end_in_an_explicit_failure(aws):
+    upload(aws[0], "b1")
+    aws[1].errors += ["ThrottlingException", "ThrottlingException"]
     with pytest.raises(ClientError):
-        run(events[2], aws)
-    assert outcome(events[2], aws) == "STARTED"
-    assert len(aws[1].runs) == 1
+        send(aws, "b1")
+    assert status(aws, "b1") == "PENDING"
+    with pytest.raises(ClientError):
+        tick(aws)
+    assert status(aws, "b1") == "FAILED" and aws[1].runs == []
 
 
-def test_s3_access_error_is_raised(aws):
-    events = upload_all(aws[0])
+@pytest.mark.parametrize("glue_started", [True, False])
+def test_crash_during_start_never_duplicates_a_run(aws, monkeypatch, glue_started):
+    upload(aws[0], "b1")
+    real = aws[1].start_job_run
 
-    def denied(**kwargs):
-        raise client_error("AccessDenied", "HeadObject")
+    def crash(**kwargs):
+        if glue_started:
+            real(**kwargs)
+        raise TimeoutError("connection lost")
 
-    aws[0].head_object = denied
-    with pytest.raises(ClientError, match="AccessDenied"):
-        run(events[2], aws)
+    aws[1].start_job_run = crash
+    with pytest.raises(TimeoutError):
+        send(aws, "b1")
+    aws[1].start_job_run = real
+    tick(aws)
+    assert len(aws[1].runs) == int(glue_started)
+    monkeypatch.setattr(bl, "now", lambda: datetime.now(timezone.utc) + timedelta(hours=1))
+    tick(aws)
+    assert len(aws[1].runs) == 1 and status(aws, "b1") == "RUNNING"
+
+
+# --- durable idempotency ---
+def test_duplicate_events_after_success_do_nothing(aws):
+    upload(aws[0], "b1")
+    send(aws, "b1")
+    aws[1].finish()
+    tick(aws)
+    for name in ("manifest.json", "orders.csv", "customers.csv") * 3:
+        assert send(aws, "b1", name) == "DUPLICATE"
+    assert started(aws) == ["b1"] and status(aws, "b1") == "SUCCEEDED"
+
+
+def test_more_than_50_processed_batches_are_still_remembered(aws):
+    for i in range(60):
+        upload(aws[0], f"b{i}")
+        send(aws, f"b{i}")
+        aws[1].finish()
+    tick(aws)
+    assert send(aws, "b0") == "DUPLICATE"
+    assert len(aws[1].runs) == 60
+
+
+def test_concurrent_ledger_writes_are_retried(aws):
+    upload(aws[0], "b1")
+    send(aws, "b1")
+    upload(aws[0], "b2")
+    aws[0].conflicts = 3
+    assert send(aws, "b2") == "PENDING"
+    assert status(aws, "b1") == "RUNNING" and status(aws, "b2") == "PENDING"
+
+
+def test_scheduled_sweep_recovers_a_batch_whose_events_were_lost(aws, monkeypatch):
+    upload(aws[0], "b1")
+    monkeypatch.setattr(bl, "now", lambda: T0 + timedelta(minutes=30))
+    tick(aws, "aws.events")
+    assert started(aws) == ["b1"]
+
+
+def test_sweep_ignores_old_batches_if_the_ledger_is_lost(aws, monkeypatch):
+    upload(aws[0], "b1")
+    monkeypatch.setattr(bl, "now", lambda: T0 + timedelta(days=3))
+    tick(aws, "aws.events")
     assert aws[1].runs == []
 
 
-@pytest.mark.parametrize("value", [None, ""])
-def test_no_job_name_means_no_glue_calls(aws, monkeypatch, value):
-    if value is None:
-        monkeypatch.delenv("GLUE_JOB_NAME")
-    else:
-        monkeypatch.setenv("GLUE_JOB_NAME", value)
-    events = upload_all(aws[0])
-    assert t.lambda_handler(events[2], None, s3=aws[0], glue=object())["outcomes"][0]["outcome"] == "GLUE_DISABLED"
+def test_no_job_name_means_validate_only(aws, monkeypatch):
+    monkeypatch.delenv("GLUE_JOB_NAME")
+    upload(aws[0], "b1")
+    assert send(aws, "b1") == "GLUE_DISABLED"
+    assert bl.LEDGER_KEY not in aws[0].objects and aws[1].runs == []
 
 
-def test_glue_adapter_uses_the_real_api_shapes():
-    client = boto3.client("glue", region_name="ap-south-1",
-                          aws_access_key_id="testing", aws_secret_access_key="testing")
-    job = t.GlueJob(client, "ecommerce-medallion-etl")
-    with Stubber(client) as stub:
-        stub.add_response("get_job_runs",
-                          {"JobRuns": [{"Id": "jr_1", "Arguments": {"--batch_id": "abc"}}]},
-                          {"JobName": "ecommerce-medallion-etl", "MaxResults": 50})
-        stub.add_response("start_job_run", {"JobRunId": "jr_2"},
-                          {"JobName": "ecommerce-medallion-etl", "Arguments": {"--batch_id": "def"}})
-        assert job.find_run("abc") == "jr_1"
-        assert job.start("def") == "jr_2"
-        stub.assert_no_pending_responses()
+# --- permissions ---
+def test_s3_permissions_are_restricted():
+    arn = f"arn:aws:s3:::{BUCKET}"
+    assert allowed("s3:ListBucket", arn, "bronze/batches/b1/")
+    for prefix in (None, "", "silver/", "gold/", "scripts/", "pipeline-state/"):
+        assert not allowed("s3:ListBucket", arn, prefix), prefix
+    assert allowed("s3:GetObject", f"{arn}/bronze/batches/b1/orders.csv")
+    for key in ("silver/x", "gold/x", "scripts/x", "athena-results/x", "pipeline-state/other.json"):
+        assert not allowed("s3:GetObject", f"{arn}/{key}") and not allowed("s3:PutObject", f"{arn}/{key}")
+    assert not allowed("s3:PutObject", f"{arn}/bronze/batches/b1/orders.csv")
+
+
+# --- manifest helper and real API shapes ---
+def test_make_manifest_is_accepted_by_the_lambda(aws, tmp_path):
+    for name in NAMES:
+        (tmp_path / f"{name}.csv").write_bytes(content(name, "h"))
+    path = make_manifest.write_manifest(tmp_path, "b1")
+    for name in (*[f"{n}.csv" for n in NAMES], "manifest.json"):
+        aws[0].put(f"bronze/batches/b1/{name}", (tmp_path / name).read_bytes())
+    assert path == tmp_path / "manifest.json" and send(aws, "b1") == "PENDING"
+    with pytest.raises(ValueError, match="batch_id"):
+        make_manifest.write_manifest(tmp_path, "../x")
+
+
+def test_request_shapes_match_the_real_apis():
+    keys = dict(region_name="ap-south-1", aws_access_key_id="testing", aws_secret_access_key="testing")
+    s3, glue = boto3.client("s3", **keys), boto3.client("glue", **keys)
+    with Stubber(s3) as s3stub, Stubber(glue) as gluestub:
+        s3stub.add_response("put_object", {}, {"Bucket": BUCKET, "Key": bl.LEDGER_KEY, "Body": ANY, "IfMatch": "e"})
+        s3stub.add_response("put_object", {}, {"Bucket": BUCKET, "Key": bl.LEDGER_KEY, "Body": ANY, "IfNoneMatch": "*"})
+        assert bl.Ledger(s3, BUCKET).save({}, "e") and bl.Ledger(s3, BUCKET).save({}, None)
+        name = "ecommerce-medallion-etl"
+        gluestub.add_response("start_job_run", {"JobRunId": "jr"}, {"JobName": name, "Arguments": {"--batch_id": "b"}})
+        gluestub.add_response("get_job_run", {"JobRun": {}}, {"JobName": name, "RunId": "jr"})
+        gluestub.add_response("get_job_runs", {"JobRuns": []}, {"JobName": name})
+        glue.start_job_run(JobName=name, Arguments={"--batch_id": "b"})
+        glue.get_job_run(JobName=name, RunId="jr")
+        assert bl.find_run(glue, name, "token") is None

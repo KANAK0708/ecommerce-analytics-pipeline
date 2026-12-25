@@ -38,13 +38,17 @@ def grants(name: str) -> list[tuple[str, str]]:
     return pairs
 
 
-def test_lambda_can_only_read_s3_and_start_the_one_job():
+def test_lambda_permissions_are_narrow():
     pairs = grants("lambda-policy.json")
     assert {a for a, _ in pairs} == {
-        "s3:GetObject", "s3:ListBucket", "glue:StartJobRun", "glue:GetJobRuns",
+        "s3:GetObject", "s3:PutObject", "s3:ListBucket", "glue:StartJobRun", "glue:GetJobRun", "glue:GetJobRuns",
         "logs:CreateLogStream", "logs:PutLogEvents",
     }
-    assert [r for a, r in pairs if a == "s3:GetObject"] == [f"{BUCKET}/bronze/*"]
+    ledger = f"{BUCKET}/pipeline-state/ledger.json"
+    assert [r for a, r in pairs if a == "s3:PutObject"] == [ledger]
+    assert [r for a, r in pairs if a == "s3:GetObject"] == [f"{BUCKET}/bronze/*", ledger]
+    [listing] = [s for s in load("lambda-policy.json")["Statement"] if s["Action"] == "s3:ListBucket"]
+    assert listing["Condition"] == {"StringLike": {"s3:prefix": ["bronze/*"]}}
     for action, resource in pairs:
         if action.startswith("glue:"):
             assert resource.endswith(":job/ecommerce-medallion-etl")
@@ -64,10 +68,15 @@ def test_trust_policies(name, service):
 
 
 def test_notification_cannot_recurse():
-    [config] = load("s3-notification.json")["LambdaFunctionConfigurations"]
-    assert config["Filter"]["Key"]["FilterRules"] == [
-        {"Name": "prefix", "Value": "bronze/"}, {"Name": "suffix", "Value": ".csv"},
-    ]
+    configs = load("s3-notification.json")["LambdaFunctionConfigurations"]
+    rules = [{r["Name"]: r["Value"] for r in c["Filter"]["Key"]["FilterRules"]} for c in configs]
+    assert rules == [{"prefix": "bronze/", "suffix": ".csv"}, {"prefix": "bronze/", "suffix": "manifest.json"}]
+
+
+def test_glue_state_events_are_limited_to_this_job():
+    pattern = load("eventbridge-glue-state.json")
+    assert pattern["detail"]["jobName"] == ["ecommerce-medallion-etl"]
+    assert set(pattern["detail"]["state"]) == {"SUCCEEDED", "FAILED", "TIMEOUT", "STOPPED"}
 
 
 def test_glue_job_settings_match_the_plan_and_the_api():
@@ -94,7 +103,7 @@ def test_built_packages_import_without_the_repository(tmp_path):
     assert (tmp_path / "glue_job.py").read_bytes() == (ROOT / "src" / "glue_job.py").read_bytes()
     with zipfile.ZipFile(tmp_path / "lambda.zip") as z:
         assert sorted(z.namelist()) == [
-            "aws/__init__.py", "aws/lambda_bronze_validator.py", "aws/lambda_pipeline_trigger.py",
+            "aws/__init__.py", "aws/batch_ledger.py", "aws/lambda_bronze_validator.py", "aws/lambda_pipeline_trigger.py",
         ]
     for archive, module in (("lambda.zip", "aws.lambda_pipeline_trigger"), ("src.zip", "src.glue_job")):
         code = f"import sys; sys.path.insert(0, {str(tmp_path / archive)!r}); import {module} as m; print(m.__file__)"

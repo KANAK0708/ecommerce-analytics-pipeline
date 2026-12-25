@@ -70,10 +70,10 @@ Only Task 1 (S3-capable ETL code and local tests) is approved for implementation
 - **Write safety**: Silver output must be under `silver/` and Gold output under `gold/`, and no output may overlap Bronze. All three files are validated before the first write. S3 overwrites are not atomic, so a failure during a write is repaired by rerunning.
 - **No crawler**: the three Athena tables already point at the Gold folders.
 
-### 9.1 Task 2: Lambda to Glue orchestration (built 2026-12-25, awaiting Project Owner review)
-- **Handler**: `aws/lambda_pipeline_trigger.py` calls the section 8 validator unchanged. Glue is called only when `GLUE_JOB_NAME` is set.
-- **Batch**: the three fixed files, uploaded within `BATCH_WINDOW_SECONDS` (900) of each other. `batch_id` is a hash of their keys, ETags and upload times.
-- **One run per batch**: a run with the same `batch_id` in any state blocks another, and the job allows one concurrent run. A failed batch is rerun by hand.
-- **Changed from the written plan**: any event that sees a complete batch may start it, not only the newest file's event. The newest-file rule could leave a batch never started when events arrived early or upload times tied.
-- **Changed from the written plan**: the Lambda role's `s3:ListBucket` has no prefix condition, so that a missing file is reported as missing rather than access denied.
-- **Known limits**: wait 15 minutes between batches, or old and new files can be mixed. A batch arriving while a run is active is dropped if the run outlasts Lambda's two retries.
+### 9.1 Lambda to Glue orchestration (corrected after Project Owner review 2026-12-25)
+- **Batch**: one folder `bronze/batches/<batch_id>/` with the three CSVs and `manifest.json` (batch_id and SHA-256 of each file). Complete only when all exist, hashes match and each file passes the Phase 3 content rules. Replaces the 15-minute time window. Glue re-checks the hashes before writing.
+- **Durable record and queue**: `pipeline-state/ledger.json`, changed only by conditional S3 writes. Oldest PENDING batch starts when no batch is STARTING or RUNNING. No new AWS service for storage.
+- **Failures**: one automatic retry (`MAX_ATTEMPTS=2`), then FAILED; a stopped run is not retried. Manual rerun with `{"retry_batch": id}`.
+- **EventBridge** (listed in the TRD): a Glue state-change rule and a 15-minute schedule advance the queue and pick up batches from the last 24 hours whose S3 events were lost.
+- **Lambda S3 access**: list `bronze/` only, read `bronze/*`, read and write the one ledger object. Lambda cannot write Bronze.
+- **Any event** of a batch may submit it (accepted by the Project Owner).

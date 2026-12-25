@@ -16,7 +16,7 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-LAMBDA_FILES = ("aws/lambda_bronze_validator.py", "aws/lambda_pipeline_trigger.py")
+LAMBDA_FILES = ("aws/batch_ledger.py", "aws/lambda_bronze_validator.py", "aws/lambda_pipeline_trigger.py")
 
 
 def build(out_dir: str | Path = ROOT / "build") -> Path:

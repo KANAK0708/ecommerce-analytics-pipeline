@@ -69,3 +69,11 @@ Only Task 1 (S3-capable ETL code and local tests) is approved for implementation
 - **Glue entry point**: `src/glue_job.py` takes `--bronze_path`, `--silver_path`, `--gold_path`, `--reference_date` and `--batch_id`. It reuses the Silver cleaning and Gold functions, so there is one copy of the business rules. No data contract, rule or output schema changes.
 - **Write safety**: Silver output must be under `silver/` and Gold output under `gold/`, and no output may overlap Bronze. All three files are validated before the first write. S3 overwrites are not atomic, so a failure during a write is repaired by rerunning.
 - **No crawler**: the three Athena tables already point at the Gold folders.
+
+### 9.1 Task 2: Lambda to Glue orchestration (built 2026-12-25, awaiting Project Owner review)
+- **Handler**: `aws/lambda_pipeline_trigger.py` calls the section 8 validator unchanged. Glue is called only when `GLUE_JOB_NAME` is set.
+- **Batch**: the three fixed files, uploaded within `BATCH_WINDOW_SECONDS` (900) of each other. `batch_id` is a hash of their keys, ETags and upload times.
+- **One run per batch**: a run with the same `batch_id` in any state blocks another, and the job allows one concurrent run. A failed batch is rerun by hand.
+- **Changed from the written plan**: any event that sees a complete batch may start it, not only the newest file's event. The newest-file rule could leave a batch never started when events arrived early or upload times tied.
+- **Changed from the written plan**: the Lambda role's `s3:ListBucket` has no prefix condition, so that a missing file is reported as missing rather than access denied.
+- **Known limits**: wait 15 minutes between batches, or old and new files can be mixed. A batch arriving while a run is active is dropped if the run outlasts Lambda's two retries.

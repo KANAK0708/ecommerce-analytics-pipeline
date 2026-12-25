@@ -1,0 +1,5 @@
+{
+  "--silver_path": "s3://kanak-ecommerce-analytics-2026-693121/silver/_glue_test/",
+  "--gold_path": "s3://kanak-ecommerce-analytics-2026-693121/gold/_glue_test/",
+  "--batch_id": "test"
+}

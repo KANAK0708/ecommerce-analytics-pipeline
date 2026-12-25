@@ -48,6 +48,7 @@ from typing import Dict, List, Optional, Sequence
 from pyspark.sql import Column, DataFrame, SparkSession, Window
 from pyspark.sql import functions as F
 from pyspark.sql.types import DecimalType, StringType, StructField, StructType
+from pyspark.sql.utils import AnalysisException
 
 from src.utils.paths import ensure_no_overlap, validate_write_destinations
 
@@ -111,7 +112,23 @@ class CleanResult:
 # Reading Bronze
 # ---------------------------------------------------------------------------
 def read_raw_csv(spark: SparkSession, path: str | Path, expected_columns: Sequence[str]) -> DataFrame:
+    """Read a local raw CSV: check the file exists, then apply ``read_validated_csv``.
+
+    Raises:
+        FileNotFoundError: the file does not exist.
+        ValueError: see ``read_validated_csv``.
+    """
+    path = Path(path)
+    if not path.is_file():
+        raise FileNotFoundError(f"Raw input file not found: {path}")
+    return read_validated_csv(spark, str(path), expected_columns)
+
+
+def read_validated_csv(spark: SparkSession, path: str, expected_columns: Sequence[str]) -> DataFrame:
     """Read a raw CSV with every column as STRING and validate its header.
+
+    ``path`` is handed to Spark as a plain string, so it can be a local file or an
+    ``s3://`` object (``pathlib`` would corrupt an S3 URI into ``s3:/``).
 
     Why strings: if Spark inferred types, a value like "abc" in an INT column would
     become NULL silently. Reading strings lets *us* decide what is invalid.
@@ -124,17 +141,19 @@ def read_raw_csv(spark: SparkSession, path: str | Path, expected_columns: Sequen
     here, before any Silver or Gold output is written. The Bronze file is only read.
 
     Raises:
-        FileNotFoundError: the file does not exist.
+        FileNotFoundError: Spark finds nothing at ``path``.
         ValueError: the header does not match the contract, or a row has the wrong
             number of fields.
     """
-    path = Path(path)
-    if not path.is_file():
-        raise FileNotFoundError(f"Raw input file not found: {path}")
-
-    header = spark.read.option("header", True).option("inferSchema", False).csv(str(path)).columns
+    name = path.replace("\\", "/").rsplit("/", 1)[-1]
+    try:
+        header = spark.read.option("header", True).option("inferSchema", False).csv(path).columns
+    except AnalysisException as exc:
+        if exc.getCondition() == "PATH_NOT_FOUND":
+            raise FileNotFoundError(f"Raw input file not found: {path}") from exc
+        raise
     if header != list(expected_columns):
-        raise ValueError(f"Header mismatch in {path.name}: expected {list(expected_columns)}, got {header}")
+        raise ValueError(f"Header mismatch in {name}: expected {list(expected_columns)}, got {header}")
 
     schema = StructType(
         [StructField(c, StringType(), True) for c in expected_columns]
@@ -145,7 +164,7 @@ def read_raw_csv(spark: SparkSession, path: str | Path, expected_columns: Sequen
         .option("mode", "PERMISSIVE")
         .option("columnNameOfCorruptRecord", _CORRUPT_COL)
         .schema(schema)
-        .csv(str(path))
+        .csv(path)
         # Spark refuses queries that reference only the corrupt-record column of an
         # uncached CSV scan, so cache before checking it.
         .cache()
@@ -156,7 +175,7 @@ def read_raw_csv(spark: SparkSession, path: str | Path, expected_columns: Sequen
         examples = [r[_CORRUPT_COL] for r in malformed.select(_CORRUPT_COL).limit(5).collect()]
         df.unpersist()
         raise ValueError(
-            f"{path.name}: {bad_count} row(s) have the wrong number of fields "
+            f"{name}: {bad_count} row(s) have the wrong number of fields "
             f"(expected {len(expected_columns)}). Batch aborted before any output was written. "
             f"Examples: {examples}"
         )

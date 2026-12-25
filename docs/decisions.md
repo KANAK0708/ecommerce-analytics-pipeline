@@ -51,3 +51,11 @@
 - CSV rows with extra or missing fields cannot be mapped safely onto contract columns, so they abort the batch before any Silver or Gold output is written. Bronze files are only read.
 - Raw and output paths are canonicalized (absolute, `..` and symlinks resolved, case-normalized); Silver/Gold write folders that equal, contain or sit inside the raw folder are rejected before any write. Gold may not overlap Silver.
 - `rejected_at` is a timezone-aware UTC instant passed to Spark as epoch microseconds, so the stored value does not depend on the machine's local timezone.
+
+## 8. Phase 3 Lambda Bronze Validator (Option A, approved by Project Owner 2026-12-02)
+- New read-only handler `aws/lambda_bronze_validator.py` (tests: `tests/test_lambda_bronze_validator.py`, full detail in `docs/lambda_bronze_validator.md`). It never writes/moves/deletes S3 objects; no Glue trigger, no SNS. The older `aws/lambda_trigger.py` draft is left untouched and is not deployed.
+- Checks per S3 record: event shape (`invalid_event`), bucket (`unexpected_bucket`), `.csv` extension (`unsupported_file_type`), key `bronze/{customers|inventory|orders}.csv` (`invalid_key`), size (`empty_file`, `file_too_large`), UTF-8 (`not_utf8`), exact contract header with missing/unexpected columns listed (`header_mismatch`), at least one data row (`no_data_rows`), sampled rows well-formed with the contract field count (`malformed_csv`), object still present (`object_missing`); then 3-file batch completeness (`BATCH_COMPLETE` / `BATCH_WAITING`).
+- Content checks use only the first 4 KB (one ranged read). Full row-level validation stays in Silver cleaning (Phase 2); data contracts are unchanged.
+- One JSON log line per file (VALID at INFO, REJECTED at ERROR, IGNORED at WARNING) plus a summary line; every result has `status`, `errors` and plain-English `messages`. The raw event is not logged (uploader IP / principal ID).
+- Retries: bad files and malformed events are results, not exceptions, so Lambda does not retry them. Infrastructure errors (AccessDenied, throttling) are re-raised so Lambda can retry.
+- Duplicates: S3 delivers at least once; because the function is read-only, a repeat is harmless and is recognizable by identical `sequencer`/`etag`. No de-duplication store is added (outside the approved stack). A future Glue trigger must guard against repeated `BATCH_COMPLETE`.

@@ -1,0 +1,3 @@
+product_id,product_name,category,current_stock,reorder_threshold
+PROD_1001,Wireless Guidebook,Books,40,75
+PROD_1002,Eco Biography,Books,120,75

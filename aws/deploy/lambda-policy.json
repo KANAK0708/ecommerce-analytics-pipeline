@@ -1,0 +1,55 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ReadBronze",
+      "Effect": "Allow",
+      "Action": "s3:GetObject",
+      "Resource": "arn:aws:s3:::kanak-ecommerce-analytics-2026-693121/bronze/*"
+    },
+    {
+      "Sid": "ListBronzeOnly",
+      "Effect": "Allow",
+      "Action": "s3:ListBucket",
+      "Resource": "arn:aws:s3:::kanak-ecommerce-analytics-2026-693121",
+      "Condition": {
+        "StringLike": {
+          "s3:prefix": [
+            "bronze/*"
+          ]
+        }
+      }
+    },
+    {
+      "Sid": "ReadBatchLedger",
+      "Effect": "Allow",
+      "Action": "s3:GetObject",
+      "Resource": "arn:aws:s3:::kanak-ecommerce-analytics-2026-693121/pipeline-state/ledger.json"
+    },
+    {
+      "Sid": "WriteBatchLedger",
+      "Effect": "Allow",
+      "Action": "s3:PutObject",
+      "Resource": "arn:aws:s3:::kanak-ecommerce-analytics-2026-693121/pipeline-state/ledger.json"
+    },
+    {
+      "Sid": "StartOneGlueJob",
+      "Effect": "Allow",
+      "Action": [
+        "glue:StartJobRun",
+        "glue:GetJobRun",
+        "glue:GetJobRuns"
+      ],
+      "Resource": "arn:aws:glue:ap-south-1:*:job/ecommerce-medallion-etl"
+    },
+    {
+      "Sid": "WriteOwnLogs",
+      "Effect": "Allow",
+      "Action": [
+        "logs:CreateLogStream",
+        "logs:PutLogEvents"
+      ],
+      "Resource": "arn:aws:logs:ap-south-1:*:log-group:/aws/lambda/ecommerce-bronze-validator:*"
+    }
+  ]
+}

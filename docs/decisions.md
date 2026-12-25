@@ -59,3 +59,21 @@
 - One JSON log line per file (VALID at INFO, REJECTED at ERROR, IGNORED at WARNING) plus a summary line; every result has `status`, `errors` and plain-English `messages`. The raw event is not logged (uploader IP / principal ID).
 - Retries: bad files and malformed events are results, not exceptions, so Lambda does not retry them. Infrastructure errors (AccessDenied, throttling) are re-raised so Lambda can retry.
 - Duplicates: S3 delivers at least once; because the function is read-only, a repeat is harmless and is recognizable by identical `sequencer`/`etag`. No de-duplication store is added (outside the approved stack). A future Glue trigger must guard against repeated `BATCH_COMPLETE`.
+
+## 9. Phase 4 AWS Runtime Decisions (Phase 4 plan, Task 1 approved by Project Owner 2026-12-25)
+Only Task 1 (S3-capable ETL code and local tests) is approved for implementation. Lambda changes, AWS resources, the S3 notification and GitHub Actions changes each still need their own approval.
+
+- **Target flow** (replaces "validate only, ETL stays local, no Glue" from 2026-12-02): S3 `bronze/` upload -> Lambda validation -> AWS Glue PySpark job -> Silver and Gold Parquet -> Glue Data Catalog -> Athena. The local pipeline stays for development. The validator in section 8 is unchanged until Task 2.
+- **Runtime** (replaces "Python 3.11 ... PySpark 3.5 compatibility" in section 6 for the ETL): AWS Glue 6.0 (Spark 4.1.1, Python 3.13). `requirements.txt` pins `pyspark==4.1.1`. Local development and CI stay on Python 3.11.
+- **Admin access**: `kanak-admin` is narrowed in Task 9, after the two service roles exist, instead of before the Lambda work, because creating roles needs admin-level IAM rights.
+- **Glue entry point**: `src/glue_job.py` takes `--bronze_path`, `--silver_path`, `--gold_path`, `--reference_date` and `--batch_id`. It reuses the Silver cleaning and Gold functions, so there is one copy of the business rules. No data contract, rule or output schema changes.
+- **Write safety**: Silver output must be under `silver/` and Gold output under `gold/`, and no output may overlap Bronze. All three files are validated before the first write. S3 overwrites are not atomic, so a failure during a write is repaired by rerunning.
+- **No crawler**: the three Athena tables already point at the Gold folders.
+
+### 9.1 Lambda to Glue orchestration (corrected after Project Owner review 2026-12-25)
+- **Batch**: one folder `bronze/batches/<batch_id>/` with the three CSVs and `manifest.json` (batch_id and SHA-256 of each file). Complete only when all exist, hashes match and each file passes the Phase 3 content rules. Replaces the 15-minute time window. Glue re-checks the hashes before writing.
+- **Durable record and queue**: `pipeline-state/ledger.json`, changed only by conditional S3 writes. Oldest PENDING batch starts when no batch is STARTING or RUNNING. No new AWS service for storage.
+- **Failures**: one automatic retry (`MAX_ATTEMPTS=2`), then FAILED; a stopped run is not retried. Manual rerun with `{"retry_batch": id}`.
+- **EventBridge** (listed in the TRD): a Glue state-change rule and a 15-minute schedule advance the queue and pick up batches from the last 24 hours whose S3 events were lost.
+- **Lambda S3 access**: list `bronze/` only, read `bronze/*`, read and write the one ledger object. Lambda cannot write Bronze.
+- **Any event** of a batch may submit it (accepted by the Project Owner).

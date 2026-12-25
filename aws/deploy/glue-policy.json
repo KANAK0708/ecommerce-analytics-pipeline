@@ -1,0 +1,48 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ReadData",
+      "Effect": "Allow",
+      "Action": "s3:GetObject",
+      "Resource": [
+        "arn:aws:s3:::kanak-ecommerce-analytics-2026-693121/bronze/*",
+        "arn:aws:s3:::kanak-ecommerce-analytics-2026-693121/scripts/*",
+        "arn:aws:s3:::kanak-ecommerce-analytics-2026-693121/silver/*",
+        "arn:aws:s3:::kanak-ecommerce-analytics-2026-693121/gold/*"
+      ]
+    },
+    {
+      "Sid": "WriteSilverAndGold",
+      "Effect": "Allow",
+      "Action": [
+        "s3:PutObject",
+        "s3:DeleteObject",
+        "s3:AbortMultipartUpload"
+      ],
+      "Resource": [
+        "arn:aws:s3:::kanak-ecommerce-analytics-2026-693121/silver/*",
+        "arn:aws:s3:::kanak-ecommerce-analytics-2026-693121/gold/*"
+      ]
+    },
+    {
+      "Sid": "ListBucket",
+      "Effect": "Allow",
+      "Action": [
+        "s3:ListBucket",
+        "s3:GetBucketLocation"
+      ],
+      "Resource": "arn:aws:s3:::kanak-ecommerce-analytics-2026-693121"
+    },
+    {
+      "Sid": "WriteGlueLogs",
+      "Effect": "Allow",
+      "Action": [
+        "logs:CreateLogGroup",
+        "logs:CreateLogStream",
+        "logs:PutLogEvents"
+      ],
+      "Resource": "arn:aws:logs:ap-south-1:*:log-group:/aws-glue/jobs/*"
+    }
+  ]
+}

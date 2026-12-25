@@ -1,0 +1,27 @@
+{
+  "Name": "ecommerce-medallion-etl",
+  "Role": "ecommerce-glue-etl-role",
+  "GlueVersion": "6.0",
+  "WorkerType": "G.1X",
+  "NumberOfWorkers": 2,
+  "Timeout": 10,
+  "MaxRetries": 0,
+  "ExecutionProperty": {
+    "MaxConcurrentRuns": 1
+  },
+  "Command": {
+    "Name": "glueetl",
+    "PythonVersion": "3",
+    "ScriptLocation": "s3://kanak-ecommerce-analytics-2026-693121/scripts/glue_job.py"
+  },
+  "DefaultArguments": {
+    "--extra-py-files": "s3://kanak-ecommerce-analytics-2026-693121/scripts/src.zip",
+    "--bronze_path": "s3://kanak-ecommerce-analytics-2026-693121/bronze/",
+    "--silver_path": "s3://kanak-ecommerce-analytics-2026-693121/silver/",
+    "--gold_path": "s3://kanak-ecommerce-analytics-2026-693121/gold/",
+    "--reference_date": "2026-11-19",
+    "--batch_id": "manual",
+    "--conf": "spark.hadoop.fs.s3a.endpoint.region=ap-south-1",
+    "--job-bookmark-option": "job-bookmark-disable"
+  }
+}

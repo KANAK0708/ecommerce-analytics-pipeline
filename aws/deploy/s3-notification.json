@@ -1,0 +1,46 @@
+{
+  "LambdaFunctionConfigurations": [
+    {
+      "Id": "bronze-csv-pipeline",
+      "LambdaFunctionArn": "arn:aws:lambda:ap-south-1:ACCOUNT_ID:function:ecommerce-bronze-validator",
+      "Events": [
+        "s3:ObjectCreated:*"
+      ],
+      "Filter": {
+        "Key": {
+          "FilterRules": [
+            {
+              "Name": "prefix",
+              "Value": "bronze/"
+            },
+            {
+              "Name": "suffix",
+              "Value": ".csv"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "Id": "bronze-manifest-pipeline",
+      "LambdaFunctionArn": "arn:aws:lambda:ap-south-1:ACCOUNT_ID:function:ecommerce-bronze-validator",
+      "Events": [
+        "s3:ObjectCreated:*"
+      ],
+      "Filter": {
+        "Key": {
+          "FilterRules": [
+            {
+              "Name": "prefix",
+              "Value": "bronze/"
+            },
+            {
+              "Name": "suffix",
+              "Value": "manifest.json"
+            }
+          ]
+        }
+      }
+    }
+  ]
+}
